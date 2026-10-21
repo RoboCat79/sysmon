@@ -76,7 +76,7 @@ pub struct SystemMonitor {
     pub cpu: CPU,
     pub memory: Memory,
     pub gpu: GPU,
-    // pub cooling: Cooling,
+    pub cooling: Cooling,
     pub network: Network,
     pub storage: Storage,
     // pub processes: Processes,
@@ -98,7 +98,7 @@ impl SystemMonitor {
             cpu: CPU::new(&system, &components),
             memory: Memory::new(&system),
             gpu: GPU::new(),
-            // cooling: Default::default(),
+            cooling: Cooling::new(),
             network: Network::new(&networks),
             storage: Storage::new(),
             // processes: Default::default(),
@@ -119,8 +119,9 @@ impl SystemMonitor {
         self.header.update();
         self.cpu.update(&self.system, &self.components);
         self.memory.update(&self.system);
-        self.storage.update();
         self.gpu.update();
+        self.cooling.update();
+        self.storage.update();
         self.network.update(&self.networks);
     }
 
@@ -142,8 +143,9 @@ impl SystemMonitor {
         lines.extend(self.gpu.display(term_width));
 
         let left_box_b = self.network.display(left_width);
+        let right_box_b = self.cooling.display(right_width);
 
-        lines.extend(left_box_b);
+        lines.extend(box_columns(&left_box_b, &right_box_b, left_width));
 
         lines
     }
