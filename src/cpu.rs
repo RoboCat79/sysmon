@@ -12,7 +12,7 @@ use crate::ui::{
 
 const CPU_COLOR: &str = GREEN;
 const NUM_CORE_COLS: usize = 3;
-const NUM_CORE_GAP: usize = 2;
+const NUM_CORE_GAP: usize = 1;
 
 #[derive(Debug)]
 pub struct CPU {
@@ -170,7 +170,7 @@ impl CPU {
                 if idx < total_cores {
                     let core_pct = self.core_usages[idx] as f64;
                     let core_pct_str = format_percent(core_pct, 5, 1);
-                    let core_prefix = format!("C{:02}: {} ", idx + 1, core_pct_str);
+                    let core_prefix = format!("C{:02}:{} ", idx + 1, core_pct_str);
 
                     let prefix_len = strip_ansi_len(&core_prefix);
                     let mini_bar_width = col_width.saturating_sub(prefix_len).max(2);

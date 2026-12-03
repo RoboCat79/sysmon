@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use sysinfo::Networks;
 
@@ -14,7 +14,7 @@ const NETWORK_COLOR: &str = CYAN;
 
 #[derive(Debug)]
 pub struct Network {
-    pub primary_interface: String,
+    pub active_ifaces: Vec<String>,
 
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
@@ -25,8 +25,8 @@ pub struct Network {
     pub peak_rx_bps: f64,
     pub peak_tx_bps: f64,
 
-    last_rx_raw: u64,
-    last_tx_raw: u64,
+    last_raw_rx: HashMap<String, u64>,
+    last_raw_tx: HashMap<String, u64>,
     last_tick: Instant,
 
     pub rx_history: VecDeque<f64>,
@@ -40,73 +40,96 @@ impl Network {
     pub fn new(networks: &Networks) -> Self {
         let max_history_len = MAX_HISTORY_LEN;
 
-        let primary_interface = networks
-            .keys()
-            .find(|&name| name != "lo")
-            .cloned()
-            .unwrap_or_else(|| "lo".to_string());
-
-        let (rx_init, tx_init) = if let Some(data) = networks.get(&primary_interface) {
-            (data.total_received(), data.total_transmitted())
-        } else {
-            (0, 0)
-        };
-
-        Self {
-            primary_interface,
-            total_rx_bytes: rx_init,
-            total_tx_bytes: tx_init,
+        let mut component = Self {
+            active_ifaces: Vec::new(),
+            total_rx_bytes: 0,
+            total_tx_bytes: 0,
             rx_rate_bps: 0.0,
             tx_rate_bps: 0.0,
-            peak_rx_bps: 1_048_576.0,
-            peak_tx_bps: 1_048_576.0,
-            last_rx_raw: rx_init,
-            last_tx_raw: tx_init,
+            peak_rx_bps: 0.0,
+            peak_tx_bps: 0.0,
+            last_raw_rx: HashMap::new(),
+            last_raw_tx: HashMap::new(),
             last_tick: Instant::now(),
             rx_history: VecDeque::with_capacity(max_history_len),
             tx_history: VecDeque::with_capacity(max_history_len),
             max_history_len,
             history_interval: REFRESH_SPARKLINE,
             last_history_sample: Instant::now() - Duration::from_millis(500),
-        }
+        };
+
+        component.update(networks);
+        component
     }
 
     pub fn update(&mut self, networks: &Networks) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_tick).as_secs_f64().max(0.001);
 
-        if self.primary_interface == "lo" || !networks.contains_key(&self.primary_interface) {
-            if let Some(name) = networks.keys().find(|&n| n != "lo") {
-                self.primary_interface = name.clone();
+        let mut iface_names: Vec<String> = networks
+            .keys()
+            .filter(|name| {
+                let n = name.as_str();
+                n != "lo"
+                    && !n.starts_with("veth")
+                    && !n.starts_with("br-")
+                    && !n.starts_with("docker")
+            })
+            .cloned()
+            .collect();
+        iface_names.sort();
+        self.active_ifaces = iface_names;
+
+        let mut current_total_rx = 0u64;
+        let mut current_total_tx = 0u64;
+        let mut delta_rx_sum = 0u64;
+        let mut delta_tx_sum = 0u64;
+
+        for iface in &self.active_ifaces {
+            if let Some(data) = networks.get(iface) {
+                let rx = data.total_received();
+                let tx = data.total_transmitted();
+
+                current_total_rx += rx;
+                current_total_tx += tx;
+
+                let prev_rx = self.last_raw_rx.get(iface).copied().unwrap_or(rx);
+                let prev_tx = self.last_raw_tx.get(iface).copied().unwrap_or(tx);
+
+                delta_rx_sum += rx.saturating_sub(prev_rx);
+                delta_tx_sum += tx.saturating_sub(prev_tx);
+
+                self.last_raw_rx.insert(iface.clone(), rx);
+                self.last_raw_tx.insert(iface.clone(), tx);
             }
         }
 
-        if let Some(data) = networks.get(&self.primary_interface) {
-            let current_rx = data.total_received();
-            let current_tx = data.total_transmitted();
+        self.total_rx_bytes = current_total_rx;
+        self.total_tx_bytes = current_total_tx;
 
-            self.total_rx_bytes = current_rx;
-            self.total_tx_bytes = current_tx;
+        self.rx_rate_bps = delta_rx_sum as f64 / elapsed;
+        self.tx_rate_bps = delta_tx_sum as f64 / elapsed;
 
-            let delta_rx = current_rx.saturating_sub(self.last_rx_raw);
-            let delta_tx = current_tx.saturating_sub(self.last_tx_raw);
-
-            self.rx_rate_bps = delta_rx as f64 / elapsed;
-            self.tx_rate_bps = delta_tx as f64 / elapsed;
-
-            self.last_rx_raw = current_rx;
-            self.last_tx_raw = current_tx;
-            self.last_tick = now;
+        if self.rx_rate_bps > self.peak_rx_bps {
+            self.peak_rx_bps = self.rx_rate_bps;
+        }
+        if self.tx_rate_bps > self.peak_tx_bps {
+            self.peak_tx_bps = self.tx_rate_bps;
         }
 
         self.record_history_sample();
+        self.last_tick = now;
     }
 
     pub fn display(&self, width: usize) -> Vec<String> {
         let inner_width = width.saturating_sub(2);
         let lines = self.render_lines(inner_width);
 
-        let title = format!("{BOLD}{NETWORK_COLOR}Network ({}){RESET}", self.primary_interface);
+        let title = if self.active_ifaces.len() == 1 {
+            format!("{NETWORK_COLOR}{BOLD}Network ({}){RESET}", self.active_ifaces[0])
+        } else {
+            format!("{NETWORK_COLOR}{BOLD}Network ({}){RESET}", self.active_ifaces.join(", "))
+        };
 
         let style = BoxStyle {
             color_code: NETWORK_COLOR,
@@ -126,16 +149,15 @@ impl Network {
         let rx_prefix_len = strip_ansi_len(&rx_prefix);
         let rx_bar_width = content_width.saturating_sub(rx_prefix_len).max(5);
 
-        let rx_percent = (self.rx_rate_bps / self.peak_rx_bps * 100.0).clamp(0.0, 100.0);
-        let rx_bar = render_bar(
-            rx_percent,
-            rx_bar_width,
-            ColorMode::Fixed(CYAN),
-            '░',
-        );
+        let rx_percent = if self.peak_rx_bps > 0.0 {
+            (self.rx_rate_bps / self.peak_rx_bps * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let rx_bar = render_bar(rx_percent, rx_bar_width, ColorMode::Fixed(CYAN), '░');
         lines.push(BoxLine::Left(format!("{}{}", rx_prefix, rx_bar)));
 
-        let rx_trend_label = format!("{BOLD_YELLOW}Down Trend: {RESET} ");
+        let rx_trend_label = format!("{BOLD_YELLOW}Trend: {RESET} ");
         let rx_trend_len = strip_ansi_len(&rx_trend_label);
         let rx_trend_pad = rx_prefix_len.saturating_sub(rx_trend_len);
 
@@ -165,16 +187,15 @@ impl Network {
         let tx_prefix_len = strip_ansi_len(&tx_prefix);
         let tx_bar_width = content_width.saturating_sub(tx_prefix_len).max(5);
 
-        let tx_percent = (self.tx_rate_bps / self.peak_tx_bps * 100.0).clamp(0.0, 100.0);
-        let tx_bar = render_bar(
-            tx_percent,
-            tx_bar_width,
-            ColorMode::Fixed(CYAN),
-            '░',
-        );
+        let tx_percent = if self.peak_tx_bps > 0.0 {
+            (self.tx_rate_bps / self.peak_tx_bps * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let tx_bar = render_bar(tx_percent, tx_bar_width, ColorMode::Fixed(CYAN), '░');
         lines.push(BoxLine::Left(format!("{}{}", tx_prefix, tx_bar)));
 
-        let tx_trend_label = format!("{BOLD_YELLOW}Up Trend: {RESET} ");
+        let tx_trend_label = format!("{BOLD_YELLOW}Trend: {RESET} ");
         let tx_trend_len = strip_ansi_len(&tx_trend_label);
         let tx_trend_pad = tx_prefix_len.saturating_sub(tx_trend_len);
 
